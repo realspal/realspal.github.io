@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Perception Engine Final</title>
+<style>
+  html, body { margin:0; padding:0; overflow:hidden; background:black; }
+  #hint {
+    position:fixed;
+    top:10px;
+    left:10px;
+    color:white;
+    font-family:sans-serif;
+    font-size:12px;
+    opacity:0.6;
+  }
+</style>
+</head>
+<body>
+
+<div id="hint"></div>
+
+<video id="video" autoplay playsinline style="display:none;"></video>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.152.2/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/face-api.js"></script>
+
+<script>
+const video = document.getElementById('video');
+
+let intensity = 1.0;
+let audioLevel = 0;
+let audioReady = false;
+let face = {x:0.5, y:0.5};
+
+// ===== CAMERA =====
+navigator.mediaDevices.getUserMedia({ video: true })
+.then(stream=>{
+  video.srcObject = stream;
+  video.onloadedmetadata = ()=>{
+    video.play();
+    init();
+    startFace();
+  };
+});
+
+// ===== AUDIO =====
+async function startAudio(){
+  if(audioReady) return;
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    const ctx = new AudioContext();
+    const analyser = ctx.createAnalyser();
+    const mic = ctx.createMediaStreamSource(stream);
+    mic.connect(analyser);
+
+    const data = new Uint8Array(analyser.frequencyBinCount);
+
+    // ===== BEAT IMPULSE (fast hit + decay) =====
+    let prevBass = 0;
+    let beatImpulse = 0;
+
+    function update(){
+      analyser.getByteFrequencyData(data);
+
+      // focus only on bass (first ~10 bins)
+      let bass = 0;
+      let bins = 12;
+
+      for(let i=0;i<bins;i++){
+        bass += data[i];
+      }
+      bass /= bins; // avg bass energy
+
+      // dynamic threshold (relative, not fixed)
+      let threshold = prevBass * 1.15;
+
+      if(bass > threshold && bass > 60){
+        beatImpulse = 1.0;
+      }
+
+      // fast decay
+      beatImpulse *= 0.8;
+
+      audioLevel = beatImpulse;
+
+      // track previous bass
+      prevBass = prevBass * 0.9 + bass * 0.1;
+
+      requestAnimationFrame(update);
+    }
+    update();
+
+    audioReady = true;
+  }catch(e){
+    console.log("Audio blocked");
+  }
+}
+document.body.addEventListener('click', startAudio);
+
+// ===== FACE DETECTION =====
+async function startFace(){
+  try{
+    await faceapi.nets.tinyFaceDetector.loadFromUri(
+      'https://cdn.jsdelivr.net/npm/face-api.js/models'
+    );
+
+    async function detect(){
+      const res = await faceapi.detectSingleFace(
+        video,
+        new faceapi.TinyFaceDetectorOptions()
+      );
+      if(res){
+        face.x = res.box.x / video.videoWidth;
+        face.y = res.box.y / video.videoHeight;
+      }
+      setTimeout(detect, 200);
+    }
+    detect();
+  }catch(e){
+    console.log("Face detection failed");
+  }
+}
+
+// ===== INIT =====
+function init(){
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+
+  const renderer = new THREE.WebGLRenderer();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  const texture = new THREE.VideoTexture(video);
+
+  const rt1 = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight);
+  const rt2 = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight);
+
+  let curr = rt1;
+  let prev = rt2;
+
+  const material = new THREE.ShaderMaterial({
+    uniforms:{
+      tex:{value:texture},
+      prevTex:{value:prev.texture},
+      time:{value:0},
+      intensity:{value:1.0},
+      audio:{value:0},
+      face:{value:new THREE.Vector2(0.5,0.5)}
+    },
+
+    vertexShader:`
+      varying vec2 vUv;
+      void main(){
+        vUv = uv;
+        gl_Position = vec4(position,1.0);
+      }
+    `,
+
+    fragmentShader:`
+
+      uniform sampler2D tex;
+      uniform sampler2D prevTex;
+      uniform float time;
+      uniform float intensity;
+      uniform float audio;
+      uniform vec2 face;
+      varying vec2 vUv;
+
+      float rand(vec2 p){
+        return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);
+      }
+
+      vec3 rgb2hsv(vec3 c){
+          vec4 K = vec4(0., -1./3., 2./3., -1.);
+          vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+          vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+          float d = q.x - min(q.w, q.y);
+          float e = 1e-10;
+          return vec3(abs(q.z + (q.w - q.y)/(6.*d + e)), d/(q.x + e), q.x);
+      }
+
+      vec3 hsv2rgb(vec3 c){
+          vec3 p = abs(fract(c.xxx + vec3(0., 2./3., 1./3.))*6. - 3.);
+          return c.z * mix(vec3(1.), clamp(p - 1., 0., 1.), c.y);
+      }
+
+      vec3 psychedelicColor(vec3 col, float t, float intensity){
+
+          vec3 hsv = rgb2hsv(col);
+
+          // ===== FULL HUE ROTATION =====
+          float speed = 0.7;   // <-- change this for color speed
+          float pulse = sin(t * 1.5 + col.r * 5.0) * 0.05 * intensity;
+          hsv.x = fract(hsv.x + t * speed + pulse);
+
+          // ===== BOOST SATURATION =====
+          hsv.y = clamp(hsv.y * (1.3 + 0.3 * intensity), 0.0, 1.0);
+
+          vec3 shifted = hsv2rgb(hsv);
+
+          // ===== SUBTLE GLOW =====
+          shifted += sin(shifted * 8.0 + t) * 0.01 * intensity;
+
+          // ===== CONTRAST =====
+          shifted = (shifted - 0.5) * 1.6 + 0.5;
+
+          // ===== BRIGHTNESS CONTROL =====
+          shifted *= 0.85;
+
+          return clamp(shifted, 0.0, 1.0);
+      }
+
+      void main(){
+
+        vec2 uv = vec2(1.0 - vUv.x, vUv.y);
+
+        // ===== BEAT SHAKE =====
+        float shake = audio;  // audio is now an impulse (0→1→0)
+        float ang = fract(sin(time * 37.0) * 43758.5453) * 6.28318;
+        vec2 dir = vec2(cos(ang), sin(ang));
+        uv += dir * shake * 0.060;
+        
+        float audioBoost = 1.0 + audio*2.0;
+
+        // ===== MULTI-LAYER WARP =====
+        uv.x += sin(uv.y * 6.0 + time * 0.8) * 0.015 * intensity * audioBoost;
+        uv.y += cos(uv.x * 6.0 + time * 0.6) * 0.015 * intensity * audioBoost;
+
+        uv.x += sin(uv.y * 18.0 + time * 1.5) * 0.007 * intensity;
+        uv.y += cos(uv.x * 18.0 + time * 1.3) * 0.007 * intensity;
+
+        // ===== FLOW-BASED SWIRL (NO CENTER, NO PINCH) =====
+
+        float flow1 = sin(uv.y * 4.0 + time * 1.3);
+        float flow2 = cos(uv.x * 5.0 + time * 1.7);
+        float flow3 = sin((uv.x + uv.y) * 9.0 + time * 2.4);
+        float flow4 = cos((uv.x - uv.y) * 7.0 + time * 1.9);
+
+        vec2 flow = vec2(flow1 + flow3, flow2 + flow4);
+
+        float angle = 0.07 * intensity * flow.x;
+
+        float s = sin(angle);
+        float c = cos(angle);
+
+        // local rotation (NOT around center)
+        uv += vec2(
+          uv.x * c - uv.y * s - uv.x,
+          uv.x * s + uv.y * c - uv.y
+        );
+
+        // ===== FACE DISTORTION (STRONGER) =====
+        float dFace = distance(uv, face);
+        float f = smoothstep(0.35, 0.0, dFace);
+        uv += normalize(uv - face) * f * 0.005 * intensity;
+
+        // ===== CHROMATIC =====
+        float off = 0.0015 + audio*0.004;
+        float r = texture2D(tex, uv + vec2(off,0)).r;
+        float g = texture2D(tex, uv).g;
+        float b = texture2D(tex, uv - vec2(off,0)).b;
+
+        vec3 base = vec3(r,g,b);
+
+        vec3 col = psychedelicColor(base, time, intensity);
+
+        // ===== COLOR PULSE =====
+        float pulseSpeed = 1.2;
+        float pulse1 = sin(time * pulseSpeed + uv.x * 6.0 + uv.y * 4.0);
+        float pulse2 = sin(time * (pulseSpeed * 2.0) + uv.y * 12.0);
+        float pulse = 0.08 * pulse1 + 0.04 * pulse2;
+        col += col * pulse;
+
+        // ===== PATTERN =====
+        float pat = sin(uv.x*25.0 + time) * sin(uv.y*25.0 + time);
+        col += pat * 0.05 * intensity;
+
+        // ===== NOISE =====
+        col += rand(uv + time) * 0.01 * intensity;
+
+        // ===== FEEDBACK =====
+        vec3 prevCol = texture2D(prevTex, vUv).rgb;
+        col = mix(col, prevCol, 0.12 + 0.18*intensity);
+
+        // ===== SOFT FLOOR (NO BLACK CRUSH) =====
+        
+
+        // ===== FINAL CLAMP =====
+        col = clamp(col, 0.0, 1.0);
+
+        gl_FragColor = vec4(col,1.0);
+      }
+      `
+  });
+
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2,2), material);
+  scene.add(mesh);
+
+  function animate(t){
+    material.uniforms.time.value = t*0.001;
+    material.uniforms.intensity.value = intensity;
+    material.uniforms.audio.value = audioReady ? audioLevel : 0;
+    material.uniforms.prevTex.value = prev.texture;
+    material.uniforms.face.value.set(face.x, 1.0-face.y);
+
+    renderer.setRenderTarget(curr);
+    renderer.render(scene,camera);
+
+    renderer.setRenderTarget(null);
+    renderer.render(scene,camera);
+
+    let tmp = curr;
+    curr = prev;
+    prev = tmp;
+
+    requestAnimationFrame(animate);
+  }
+
+  animate();
+
+  window.addEventListener('keydown',e=>{
+    if(e.key==='0') intensity=0;
+    if(e.key==='1') intensity=0.1;
+    if(e.key==='2') intensity=0.22;
+    if(e.key==='3') intensity=0.4;
+    if(e.key==='4') intensity=0.6;
+    if(e.key==='5') intensity=0.86;
+    if(e.key==='6') intensity=1.0;
+    if(e.key==='7') intensity=1.53;
+    if(e.key==='8') intensity=1.8;
+    if(e.key==='9') intensity=2.34;
+    if(e.key==='f') document.body.requestFullscreen();
+  });
+
+  window.addEventListener('resize',()=>{
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+}
+</script>
+
+</body>
+</html>
